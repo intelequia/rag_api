@@ -35,6 +35,8 @@ from fastapi import (
 )
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pymongo.errors import ConnectionFailure
+from sqlalchemy.exc import DBAPIError
 from functools import lru_cache
 
 if TYPE_CHECKING:
@@ -56,7 +58,13 @@ from app.config import (
     PARALLEL_EXECUTION,
     RAG_DISTANCE_THRESHOLD,
 )
-from app.scope import file_clause, files_clause, resolve_scope
+from app.scope import (
+    PUBLIC_OWNER,
+    authorize_entity,
+    file_clause,
+    files_clause,
+    resolve_scope,
+)
 
 # Warn once at import time if the user set a threshold under Atlas, where
 # the score direction is inverted (Atlas vectorSearchScore: higher = better)
@@ -112,6 +120,9 @@ from app.utils.document_loader import (
 from app.utils.health import is_health_ok
 
 router = APIRouter()
+
+# Clients match on this code; LibreChat releases its lock on the file when it sees it.
+EMBEDDING_REFUSED = "RAG_EMBEDDING_REFUSED"
 
 _INGESTION_ATTEMPT_ID_KEY = "_rag_ingestion_attempt_id"
 _INGESTION_ATTEMPT_STARTED_AT_NS_KEY = "_rag_ingestion_attempt_started_at_ns"
@@ -203,9 +214,10 @@ def calculate_num_batches(total: int, batch_size: int) -> int:
 
 
 def get_user_id(request: Request, entity_id: str = None) -> str:
-    """Extract user ID from request or entity_id."""
+    """The owner an upload is recorded under: the authorized entity, or the caller."""
+    entity_id = authorize_entity(request, entity_id)
     if not hasattr(request.state, "user"):
-        return entity_id if entity_id else "public"
+        return entity_id if entity_id else PUBLIC_OWNER
     else:
         return entity_id if entity_id else request.state.user.get("id")
 
@@ -297,7 +309,7 @@ async def save_upload_file_async(file: UploadFile, temp_file_path: str) -> None:
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to save the uploaded file. Error: {str(e)}",
+            detail="Failed to save the uploaded file.",
         )
 
 
@@ -315,7 +327,7 @@ def save_upload_file_sync(file: UploadFile, temp_file_path: str) -> None:
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to save the uploaded file. Error: {str(e)}",
+            detail="Failed to save the uploaded file.",
         )
 
 
@@ -335,15 +347,13 @@ def validate_file_path(base_dir: str, file_path: str) -> Optional[str]:
 def _make_unique_temp_path(user_id: str, filename: str) -> Optional[str]:
     """Build a unique temp file path under RAG_UPLOAD_DIR/{user_id}/ to prevent
     concurrent upload collisions. Returns a validated absolute path, or None if
-    the raw filename would escape RAG_UPLOAD_DIR (path traversal rejection)."""
+    the file would not be inside RAG_UPLOAD_DIR."""
     # Validate the raw filename to reject traversal attempts
     if validate_file_path(RAG_UPLOAD_DIR, os.path.join(user_id, filename)) is None:
         return None
-    # unique_name is stem + "_" + [0-9a-f]{32} + suffix — no path separators,
-    # so it cannot escape the directory validated above.
     p = Path(filename)
     unique_name = f"{p.stem}_{uuid.uuid4().hex}{p.suffix}"
-    return str(Path(RAG_UPLOAD_DIR, user_id, unique_name).resolve())
+    return validate_file_path(RAG_UPLOAD_DIR, os.path.join(user_id, unique_name))
 
 
 async def load_file_content(
@@ -427,7 +437,7 @@ async def get_all_ids(request: Request, entity_id: str = None):
             str(e),
             traceback.format_exc(),
         )
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Failed to list file IDs.")
 
 
 @router.get("/health")
@@ -444,7 +454,7 @@ async def health_check():
             str(e),
             traceback.format_exc(),
         )
-        return {"status": "DOWN", "error": str(e)}, 503
+        return {"status": "DOWN"}, 503
 
 
 @router.get("/documents", response_model=list[DocumentResponse])
@@ -490,7 +500,7 @@ async def get_documents_by_ids(
             str(e),
             traceback.format_exc(),
         )
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Failed to retrieve documents.")
 
 
 @router.delete("/documents")
@@ -543,7 +553,7 @@ async def delete_documents(
             str(e),
             traceback.format_exc(),
         )
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Failed to delete documents.")
 
 
 # Cache query vectors only, never scoped search results. Both cache hits and
@@ -593,13 +603,19 @@ async def query_embeddings_by_file_id(
         raise http_exc
     except Exception as e:
         logger.error(
-            "Error in query embeddings | File ID: %s | Query: %s | Error: %s | Traceback: %s",
+            "Error in query embeddings | File ID: %s | Error: %s | Traceback: %s",
             body.file_id,
-            body.query,
             str(e),
             traceback.format_exc(),
         )
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Failed to query documents.")
+
+
+def _is_connection_loss(error: BaseException) -> bool:
+    """Whether a write lost its connection, so that it may still land later."""
+    return isinstance(error, ConnectionFailure) or (
+        isinstance(error, DBAPIError) and error.connection_invalidated
+    )
 
 
 async def _process_documents_async_pipeline(
@@ -635,6 +651,7 @@ async def _process_documents_async_pipeline(
     successful_batch_ids = {}
     failure_event = asyncio.Event()
     in_flight_insert_tasks = set()
+    insert_tasks: List[asyncio.Task] = []
     cleanup_needed = False
 
     num_batches = calculate_num_batches(total_chunks, EMBEDDING_BATCH_SIZE)
@@ -701,6 +718,7 @@ async def _process_documents_async_pipeline(
             )
         )
         in_flight_insert_tasks.add(insert_task)
+        insert_tasks.append(insert_task)
         try:
             batch_result_ids = await asyncio.shield(insert_task)
             cleanup_needed = True
@@ -870,6 +888,16 @@ async def _process_documents_async_pipeline(
                     get_process_memory_details(),
                 )
 
+        if isinstance(e, Exception):
+            # A lost connection in any batch decides whether the rollback can be
+            # trusted, so it must reach the caller even if another batch failed first.
+            for insert_task in insert_tasks:
+                if insert_task.cancelled():
+                    continue
+                insert_error = insert_task.exception()
+                if insert_error is not None and _is_connection_loss(insert_error):
+                    raise insert_error from e
+
         # Re-raise the original error
         raise
 
@@ -1000,6 +1028,50 @@ def _prepare_documents_sync(
     ]
 
 
+async def _confirm_nothing_stored(
+    documents: List[Document],
+    file_id: str,
+    user_id: str,
+    error: Exception,
+    executor=None,
+) -> bool:
+    """Whether a failed ingestion provably left no vectors behind.
+
+    Rows are removed by attempt id where the store supports it, so vectors of an
+    earlier ingestion of the same file stay. Other stores have no attempt id to
+    delete by; there the file must have no rows at all in the owner's scope.
+    Any doubt answers ``False``: the caller must then assume vectors may exist.
+    """
+    if _is_connection_loss(error):
+        return False
+    try:
+        if isinstance(vector_store, AsyncPgVector):
+            attempt_id = (
+                documents[0].metadata.get(_INGESTION_ATTEMPT_ID_KEY)
+                if documents
+                else None
+            )
+            if attempt_id is None:
+                return False
+            await vector_store.delete_by_metadata(
+                {"file_id": file_id, _INGESTION_ATTEMPT_ID_KEY: attempt_id},
+                executor=executor,
+            )
+            return True
+        remaining = await run_in_executor(
+            executor, vector_store.get_filtered_ids, [file_id], owners=[user_id]
+        )
+        return len(remaining) == 0
+    except Exception as cleanup_error:
+        logger.error(
+            "Could not confirm rollback | user_id=%s | file_id=%s | error=%s",
+            user_id,
+            file_id,
+            cleanup_error,
+        )
+        return False
+
+
 async def store_data_in_vector_db(
     data: Iterable[Document],
     file_id: str,
@@ -1101,7 +1173,13 @@ async def store_data_in_vector_db(
             str(e),
             traceback.format_exc(),
         )
-        return {"message": "An error occurred while adding documents.", "error": str(e)}
+        return {
+            "message": "An error occurred while adding documents.",
+            "error": "Failed to process/store the file data.",
+            "nothing_stored": await _confirm_nothing_stored(
+                docs, file_id, user_id, e, executor
+            ),
+        }
 
 
 @router.post("/local/embed")
@@ -1197,7 +1275,7 @@ async def embed_local_file(
         else:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=ERROR_MESSAGES.DEFAULT(e),
+                detail=ERROR_MESSAGES.DEFAULT(),
             )
     finally:
         # Clean up temporary UTF-8 file if it was created for encoding conversion
@@ -1215,10 +1293,11 @@ async def embed_file(
     response_status = True
     response_message = "File processed successfully."
     known_type = None
+    nothing_stored = False
     if not hasattr(request.state, "user"):
-        user_email = "public"        
+        user_email = "public"
     else:
-        user_email = request.state.user.get("email")        
+        user_email = request.state.user.get("email")
 
     user_id = get_user_id(request, entity_id)
     validated_file_path = _make_unique_temp_path(user_id, file.filename)
@@ -1305,6 +1384,7 @@ async def embed_file(
             response_message = "Failed to process/store the file data."
             if isinstance(result["error"], str):
                 response_message = result["error"]
+                nothing_stored = result.get("nothing_stored") is True
             else:
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1324,7 +1404,7 @@ async def embed_file(
         raise http_exc
     except Exception as e:
         response_status = False
-        response_message = f"Error during file processing: {str(e)}"
+        response_message = "Error during file processing."
         logger.error(
             "Error during file processing | route=embed | user_id=%s | file_id=%s | filename=%s | error=%s | traceback=%s",
             user_id,
@@ -1335,18 +1415,22 @@ async def embed_file(
         )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Error during file processing: {str(e)}",
+            detail="Error during file processing.",
         )
     finally:
         await cleanup_temp_file_async(validated_file_path)
 
-    return {
+    response = {
         "status": response_status,
         "message": response_message,
         "file_id": file_id,
         "filename": file.filename,
         "known_type": known_type,
     }
+    if nothing_stored:
+        # Lets the client retry or delete the file: this attempt left no vectors.
+        response["error"] = {"code": EMBEDDING_REFUSED, "side_effects": "none"}
+    return response
 
 
 @router.get("/documents/{id}/context")
@@ -1395,7 +1479,7 @@ async def load_document_context(request: Request, id: str, entity_id: str = None
         )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=ERROR_MESSAGES.DEFAULT(e),
+            detail=ERROR_MESSAGES.DEFAULT(),
         )
 
 
@@ -1481,7 +1565,7 @@ async def embed_file_upload(
         )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Error during file processing: {str(e)}",
+            detail="Error during file processing.",
         )
     finally:
         await cleanup_temp_file_async(validated_temp_file_path)
@@ -1540,13 +1624,12 @@ async def query_embeddings_by_file_ids(request: Request, body: QueryMultipleBody
         raise http_exc
     except Exception as e:
         logger.error(
-            "Error in query multiple embeddings | File IDs: %s | Query: %s | Error: %s | Traceback: %s",
+            "Error in query multiple embeddings | File IDs: %s | Error: %s | Traceback: %s",
             body.file_ids,
-            body.query,
             str(e),
             traceback.format_exc(),
         )
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Failed to query documents.")
 
 
 @router.post("/text")
@@ -1613,7 +1696,7 @@ async def extract_text_from_file(
         else:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Error during text extraction: {str(e)}",
+                detail="Error during text extraction.",
             )
     finally:
         await cleanup_temp_file_async(validated_temp_file_path)
