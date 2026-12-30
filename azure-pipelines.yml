@@ -42,10 +42,11 @@ steps:
       immutable_tag="${SOURCE_BRANCH}-${BUILD_ID}-${short_sha}"
       image="${ACR_LOGIN_SERVER}/${IMAGE_REPOSITORY}"
       build_date="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+      dockerfile="$SOURCE_DIRECTORY/Dockerfile.lite"
 
       docker buildx build \
         --platform linux/amd64 \
-        --file "$SOURCE_DIRECTORY/Dockerfile" \
+        --file "$dockerfile" \
         --tag "${image}:${SOURCE_BRANCH}" \
         --tag "${image}:${immutable_tag}" \
         --build-arg "BUILD_COMMIT=${SOURCE_VERSION}" \
