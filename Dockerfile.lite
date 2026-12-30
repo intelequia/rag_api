@@ -9,6 +9,9 @@ RUN apt-get update \
     netcat-openbsd \
     libgl1 \  
     libglib2.0-0 \
+    libmagic1 \
+    libimage-exiftool-perl \
+    exiftool \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.lite.txt .
