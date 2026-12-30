@@ -33,6 +33,10 @@ python-pptx==1.0.2
 xlrd==2.0.2
 langchain-aws==1.6.0
 boto3>=1.42.42,<2
+azure-identity==1.18.0
+azure-mgmt-applicationinsights==4.0.0
+azure-monitor-events-extension==0.1.0
+azure-monitor-opentelemetry==1.6.4
 chardet==5.2.0
 langchain-ollama==1.1.0
 tenacity>=9.0.0
